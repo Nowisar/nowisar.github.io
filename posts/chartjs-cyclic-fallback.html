@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A three-key config freezes Chart.js forever — Nowisar</title>
+<meta name="description" content="A cyclic _fallback that excludes the resolved key makes Chart.js' option resolver loop forever at 100% CPU. Full repro, root cause walkthrough, and the fix proposed in chartjs/Chart.js#12636.">
+<meta name="author" content="Nowisar">
+<meta property="og:type" content="article">
+<meta property="og:title" content="A three-key config freezes Chart.js forever">
+<meta property="og:description" content="Three object-valued options and two _fallback strings are enough to make new Chart() never return.">
+<meta property="og:url" content="https://nowisar.github.io/posts/chartjs-cyclic-fallback.html">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23080b12'/%3E%3Ctext x='50' y='68' font-family='monospace' font-size='58' fill='%235eead4' text-anchor='middle'%3EN%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+</head>
+<body>
+
+<header class="site">
+  <div class="inner">
+    <a class="brand" href="/">nowisar<span class="dot">.</span>github<span class="dot">.</span>io</a>
+    <nav>
+      <a href="/">writing</a>
+      <a href="https://github.com/Nowisar" rel="me">github</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+<article>
+
+  <p class="kicker">
+    <span>#denial-of-service</span>
+    <span class="sep">/</span>
+    <span>#chart.js</span>
+    <span class="sep">/</span>
+    <span>2026-12-10</span>
+  </p>
+
+  <h1 class="title">A three-key config freezes Chart.js forever</h1>
+
+  <p class="deck">
+    Chart.js walks its internal <code>_fallback</code> chain with no cycle detection. A ring of
+    two keys that simply avoids the key being resolved is enough to pin a browser tab — or a
+    Node worker — at 100% CPU, during construction, before a single pixel is drawn.
+  </p>
+
+  <div class="byline">
+    <span class="avatar">N</span>
+    <span>
+      <a href="https://github.com/Nowisar">Nowisar</a>
+      · filed as <a href="https://github.com/chartjs/Chart.js/issues/12635">chartjs/Chart.js#12635</a>
+      · 9 min read
+    </span>
+    <span class="socials">
+      <a href="https://medium.com/@nowisar" rel="me">medium</a>
+      <a href="https://x.com/nowisar1878" rel="me">x</a>
+      <a href="https://www.linkedin.com/in/mohamed-nowisar-073964327/" rel="me">linkedin</a>
+    </span>
+  </div>
+
+  <div class="tldr">
+    <h2>TL;DR</h2>
+    <ul>
+      <li>A chart config whose <code>options</code> contain <code>_fallback</code> entries forming a
+        cycle that <em>does not include the key being resolved</em> makes
+        <code>new Chart(canvas, cfg)</code> never return.</li>
+      <li>The hang is in <code>addScopesFromKey()</code> in <code>src/helpers/helpers.config.ts</code> —
+        pure option resolution, no canvas, no rendering backend involved.</li>
+      <li>Reproduced on <strong>4.6.2</strong> (npm latest) and master <code>a896869</code>, headless in
+        Node 24.20.0 and in Chromium.</li>
+      <li>Filed as <a href="https://github.com/chartjs/Chart.js/issues/12635">#12635</a>; a fix that
+        throws on a repeat instead of spinning is open as
+        <a href="https://github.com/chartjs/Chart.js/pull/12636">#12636</a>.</li>
+      <li>The practical risk is denial of service where config is not fully trusted: SSR via
+        <code>chartjs-node-canvas</code>, imported dashboard JSON, configs rebuilt from
+        <code>localStorage</code> or URL state.</li>
+    </ul>
+  </div>
+
+  <div class="toc">
+    <div class="t">On this page</div>
+    <ol>
+      <li><a href="#config">The config</a></li>
+      <li><a href="#hang">What "never returns" means</a></li>
+      <li><a href="#resolver">Reading the resolver</a></li>
+      <li><a href="#ring">Why the ring wins</a></li>
+      <li><a href="#demo">Run it yourself</a></li>
+      <li><a href="#impact">Impact, honestly scoped</a></li>
+      <li><a href="#versions">Affected versions</a></li>
+      <li><a href="#fix">The fix</a></li>
+      <li><a href="#mitigation">If you ship Chart.js today</a></li>
+      <li><a href="#timeline">Timeline &amp; links</a></li>
+    </ol>
+  </div>
+
+  <h2 id="config">The config</h2>
+
+  <p>
+    Chart.js options are resolved through a chain of <em>scopes</em>: chart-level defaults,
+    dataset options, plugin options, and so on. Object-valued options get their own resolver, and
+    that resolver supports an internal <code>_fallback</code> key so one option can inherit from
+    another — <code>interaction</code> from <code>hover</code>, <code>animation</code> from
+    <code>animations</code>. Follow the chain far enough and you land on a scope where the value
+    exists.
+  </p>
+
+  <p>
+    Nothing in that walk remembers where it has been. So this is a complete chart config:
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">repro.js</span></div>
+    <pre><code class="language-js">new Chart(document.getElementById('c'), {
+  type: 'bar',
+  data: { labels: ['a'], datasets: [{ data: [1] }] },
+  options: {
+    font: { _fallback: 'b' },   // any object-valued option that gets resolved
+    b:    { _fallback: 'c' },   // b -&gt; c -&gt; b -&gt; c -&gt; ...
+    c:    { _fallback: 'b' }
+  }
+});</code></pre>
+  </div>
+
+  <p>
+    <code>font</code> is not special. It is simply an option Chart.js resolves during layout and
+    it happens to be object-valued, which is what forces a sub-resolver to be created. <code>b</code>
+    and <code>c</code> are not real options at all — they exist only to be pointed at. All three are
+    plain, valid-looking JSON. Nothing here is a prototype trick or a type confusion; it is just
+    three keys and two strings.
+  </p>
+
+  <p>
+    In the official CodePen template, the console line after the constructor never runs:
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">codepen</span></div>
+    <pre><code class="language-js">const canvas = document.createElement('canvas');
+document.body.appendChild(canvas);
+
+new Chart(canvas, {
+  type: 'bar',
+  data: { labels: ['a'], datasets: [{ data: [1] }] },
+  options: {
+    font: { _fallback: 'b' },
+    b: { _fallback: 'c' },
+    c: { _fallback: 'b' }
+  }
+});
+
+// unreachable
+console.log('created');</code></pre>
+  </div>
+
+  <h2 id="hang">What "never returns" means</h2>
+
+  <p>
+    The control case matters, because "the config is too big" is the boring explanation and it is
+    wrong here. Remove one link from the ring — <code>c: {}</code> instead of
+    <code>c: { _fallback: 'b' }</code> — and the same config finishes in roughly 110 ms. Keep the
+    ring and the numbers change character entirely:
+  </p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Build</th><th>Result</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>4.6.2</code> (npm latest)</td><td class="bad">hang — 6.0 s CPU / 6.0 s wall, then killed</td></tr>
+        <tr><td>master <code>a896869</code> / dist/master</td><td class="bad">hang — 7.9 s CPU / 8.0 s wall, then killed</td></tr>
+        <tr><td>same config, <code>c: {}</code></td><td class="good">completes in ~110 ms</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    "CPU" and "wall" being equal is the tell: the thread is not waiting on anything, it is
+    executing. Add a counter to the walk and the shape falls out immediately:
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">instrumented addScopesFromKey</span></div>
+    <pre><code class="language-text">Error: LOOP-DETECTED addScopesFromKey iterations=50001 seen=b,c,b,c,b,c,b,c</code></pre>
+  </div>
+
+  <p>
+    Two keys, alternating, forever. Since this happens inside the constructor, before the canvas is
+    touched, it is not browser-specific and not rendering-specific: the tab locks up in Chromium,
+    and a headless Node process pins a core the same way. There is no error, no warning, and no
+    timeout — the failure mode is silence plus a hot CPU.
+  </p>
+
+  <h2 id="resolver">Reading the resolver</h2>
+
+  <p>
+    The walk lives in <code>src/helpers/helpers.config.ts</code>, and it is small enough to read in
+    one screen:
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">src/helpers/helpers.config.ts</span></div>
+    <pre><code class="language-ts">function addScopesFromKey(set, allScopes, key, fallback, item) {
+  while (key) {
+    key = addScopes(set, allScopes, key, fallback, item);
+  }
+  return key;
+}</code></pre>
+  </div>
+
+  <p>
+    <code>addScopes()</code> does the actual work: for every scope it looks up <code>key</code>,
+    adds the found scope to a set, reads that scope's <code>_fallback</code>, and — if the fallback
+    is usable — returns it as the next <code>key</code> to try. Returning <code>false</code> ends
+    the walk.
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">src/helpers/helpers.config.ts</span></div>
+    <pre><code class="language-ts">function addScopes(set, parentScopes, key, parentFallback, value) {
+  for (const parent of parentScopes) {
+    const scope = getScope(key, parent);
+    if (isArray(scope)) {
+      continue;
+    }
+    if (scope) {
+      set.add(scope);
+      const fallback = resolveFallback(scope._fallback, key, value);
+      if (typeof fallback !== 'undefined' &amp;&amp; fallback !== key &amp;&amp; fallback !== parentFallback) {
+        // When we reach the descriptor that defines a new _fallback, return that.
+        // The fallback will resume to that new scope.
+        return fallback;
+      }
+    } else if (scope === false &amp;&amp; typeof parentFallback !== 'undefined' &amp;&amp; key !== parentFallback) {
+      return null;
+    }
+  }
+  return false;
+}</code></pre>
+  </div>
+
+  <p>There are exactly two things standing between this loop and infinity:</p>
+
+  <ul>
+    <li><strong>Guard 1 — <code>fallback !== key</code>.</strong> A key cannot fall back to itself.
+      This kills the one-key case, <code>b: { _fallback: 'b' }</code>, dead.</li>
+    <li><strong>Guard 2 — <code>fallback !== parentFallback</code>.</strong> A key cannot fall back to
+      the fallback of the resolver currently being built. This is what makes
+      <code>font -&gt; b -&gt; font</code> stop: from <code>b</code>, a fallback of <code>font</code>
+      equals <code>parentFallback</code>, so no new key is returned.</li>
+  </ul>
+
+  <p>
+    Both guards compare against a single key. <code>parentFallback</code> is fixed for the entire
+    walk — it is the fallback passed into the resolver being constructed, which here is
+    <code>font</code> itself:
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">src/helpers/helpers.config.ts — createSubResolver()</span></div>
+    <pre><code class="language-ts">const fallback = resolveFallback(resolver._fallback, prop, value);
+const allScopes = [...parentScopes, ...rootScopes];
+const set = new Set();
+set.add(value);
+let key = addScopesFromKey(set, allScopes, prop, fallback || prop, value);
+if (key === null) {
+  return false;
+}
+if (typeof fallback !== 'undefined' &amp;&amp; fallback !== prop) {
+  key = addScopesFromKey(set, allScopes, fallback, key, value);
+  if (key === null) {
+    return false;
+  }
+}</code></pre>
+  </div>
+
+  <p>
+    Note what <code>set</code> is for: it accumulates the <em>scope objects</em> that were found, so
+    the resulting resolver knows what to search. It is not a visited-keys set, and nothing ever
+    checks it before asking for the next hop.
+  </p>
+
+  <h2 id="ring">Why the ring wins</h2>
+
+  <p>
+    Start the walk at <code>font</code> with <code>parentFallback = 'font'</code>. Each column is
+    a decision, not an opinion:
+  </p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th>key</th><th>scope._fallback</th>
+          <th>=== key?</th><th>=== 'font'?</th><th>next</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>1</td><td><code>font</code></td><td><code>'b'</code></td><td class="good">no</td><td class="good">no</td><td><code>b</code></td></tr>
+        <tr><td>2</td><td><code>b</code></td><td><code>'c'</code></td><td class="good">no</td><td class="good">no</td><td><code>c</code></td></tr>
+        <tr><td>3</td><td><code>c</code></td><td><code>'b'</code></td><td class="good">no</td><td class="good">no</td><td><code>b</code></td></tr>
+        <tr><td>4</td><td><code>b</code></td><td><code>'c'</code></td><td class="good">no</td><td class="good">no</td><td><code>c</code></td></tr>
+        <tr><td>5</td><td><code>c</code></td><td><code>'b'</code></td><td class="good">no</td><td class="good">no</td><td><code>b</code></td></tr>
+        <tr><td colspan="5" class="dim">… same three rows, forever …</td><td class="bad">∞</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    Every iteration is a <em>legal</em> hop by both rules. The walk is correct at every step and
+    wrong only in aggregate, which is why no assertion fires and no error surfaces.
+  </p>
+
+  <div class="note">
+    <span class="label">The one constraint on the attacker</span>
+    <p>
+      The ring must exclude two keys: the one being resolved (<code>font</code>) and
+      <code>parentFallback</code> (also <code>font</code> here). That is trivially arranged — you
+      need two spare keys to alternate between, and <code>_fallback</code> is read from
+      <em>any</em> config object without validation, so arbitrary key names are available. The
+      ring <code>b ⇄ c</code> is disjoint from the entry point, and that is the whole exploit.
+    </p>
+  </div>
+
+  <p>
+    This also explains the near-misses. <code>b: { _fallback: 'b' }</code> is caught by guard 1.
+    <code>font -&gt; b -&gt; font</code> is caught by guard 2. Only a cycle of length ≥ 2 that
+    revisits a key <em>without ever touching</em> the entry or parent fallback survives, and that
+    is the cheapest cycle to build.
+  </p>
+
+  <h2 id="demo">Run it yourself</h2>
+
+  <p>
+    Below is a faithful, reduced port of <code>addScopes()</code> and
+    <code>addScopesFromKey()</code> from master <code>a896869</code>, running in a Web Worker with
+    the exact scopes from the repro. It is isolated like this deliberately: real Chart.js would run
+    the loop on the main thread, and a genuinely hanging demo would freeze this page. The worker
+    gets killed by a watchdog, so you get the verdict without the collateral.
+  </p>
+
+  <div class="demo" data-demo>
+    <div class="demo-head">
+      <div class="t">
+        addScopesFromKey — isolated resolver walk
+        <small>scopes: font→b, b→c, c→b · entry font · parentFallback font</small>
+      </div>
+    </div>
+    <div class="controls">
+      <button class="primary" type="button" data-run="buggy">Run current logic</button>
+      <button class="fixed" type="button" data-run="fixed">Run with visited-set guard</button>
+    </div>
+    <div class="out" role="status" aria-live="polite"></div>
+    <div class="foot">
+      Demo runs in <code>assets/demo-worker.js</code>. Watchdog: 2.2 s for the unguarded run,
+      4 s for the guarded one.
+    </div>
+  </div>
+
+  <h2 id="impact">Impact, honestly scoped</h2>
+
+  <p>
+    A frozen tab is annoying, not a breach. What makes it worth writing up is the input path:
+    <code>_fallback</code> is internal and undocumented, yet the resolver reads it from
+    <em>whatever object it is handed</em>. The moment an application treats a chart config as data
+    rather than code, a single JSON blob becomes a denial of service against its own user.
+  </p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Context</th><th>What one bad config does</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Browser dashboard</td>
+          <td>Tab freezes at construction. No error dialog, no telemetry, no partial render. Refresh brings it straight back if the config is persisted.</td>
+        </tr>
+        <tr>
+          <td>SSR / <code>chartjs-node-canvas</code></td>
+          <td>The render call never returns and pins a core at 100%. In a request-driven worker pool this is a straightforward DoS: one payload burns a worker indefinitely.</td>
+        </tr>
+        <tr>
+          <td>Saved / imported config</td>
+          <td>Exported dashboard JSON, shared plugin presets, synced settings — the hang persists across sessions and spreads to whoever imports it.</td>
+        </tr>
+        <tr>
+          <td>Config from URL or <code>localStorage</code></td>
+          <td>A crafted link or a poisoned storage entry reproduces the freeze on load. Nothing needs to be clicked twice.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note warn">
+    <span class="label">What this is not</span>
+    <p>
+      Not memory exhaustion — memory stays flat while the CPU spins. Not code execution, not a
+      prototype pollution primitive, and no data is read or altered. It requires that an attacker
+      can influence a config object the application renders. Severity therefore depends entirely
+      on that path: a curiosity for a hard-coded config, a real availability bug wherever configs
+      are user-supplied or server-rendered.
+    </p>
+  </div>
+
+  <p>
+    The other guard rails in Chart.js make the gap more conspicuous. Path APIs on
+    <code>Chart.defaults</code> already reject <code>__proto__</code>, <code>prototype</code> and
+    <code>constructor</code> via an <code>UNSAFE_KEYS</code> list, and the merge path guards unsafe
+    keys. The <code>_fallback</code> walk has no equivalent — it trusts the shape it is given.
+  </p>
+
+  <h2 id="versions">Affected versions</h2>
+
+  <p>
+    Verified hanging on <code>4.6.2</code> (npm latest at the time) and on master
+    <code>a896869</code>. The code path is old and unchanged in shape, so treat any 4.x build as
+    affected until the guard lands. The quickest local check is server-side, where the render call
+    is a promise you can watch not settle:
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">check.mjs — run under a process timeout</span></div>
+    <pre><code class="language-js">import { ChartJSNodeCanvas } from 'chartjs-node-canvas';
+
+const chart = new ChartJSNodeCanvas({ width: 400, height: 300 });
+
+const cfg = {
+  type: 'bar',
+  data: { labels: ['a'], datasets: [{ data: [1] }] },
+  options: {
+    font: { _fallback: 'b' },
+    b: { _fallback: 'c' },
+    c: { _fallback: 'b' }
+  }
+};
+
+await chart.renderToBuffer(cfg);   // never settles
+console.log('returned');</code></pre>
+  </div>
+
+  <p class="dim">
+    Wrap that in <code>timeout 10 node check.mjs</code>. Exit code 124 plus a sustained 100% core
+    means the loop, not a slow machine.
+  </p>
+
+  <h2 id="fix">The fix</h2>
+
+  <p>
+    <a href="https://github.com/chartjs/Chart.js/pull/12636">PR #12636</a> takes the smallest
+    correct option: remember the keys, throw on a repeat. A chain that revisits a key can never
+    terminate, so there is no valid config that this changes.
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">src/helpers/helpers.config.ts — proposed</span></div>
+    <pre><code class="language-ts">function addScopesFromKey(set, allScopes, key, fallback, item) {
+  const visited = new Set();
+  while (key) {
+    if (visited.has(key)) {
+      throw new Error(`Circular _fallback detected: ${[...visited, key].join(' -&gt; ')}`);
+    }
+    visited.add(key);
+    key = addScopes(set, allScopes, key, fallback, item);
+  }
+  return key;
+}</code></pre>
+  </div>
+
+  <p>
+    For the repro above the message reads
+    <code>Circular _fallback detected: font -&gt; b -&gt; c -&gt; b</code>, which points straight at
+    the offending keys. The issue also floats the softer alternative — return <code>false</code> or
+    <code>null</code> and let resolution continue without the cyclic scope — for maintainers who
+    would rather not add a throwing path to config parsing.
+  </p>
+
+  <h3>Testing an infinite loop without hanging CI</h3>
+
+  <p>
+    The regression test is the interesting part. You cannot assert on a hang, and a test that
+    genuinely loops is a test that never finishes. The PR sidesteps both by making the
+    <code>_fallback</code> values <em>functions</em> — which the resolver already supports, since
+    <code>resolveFallback()</code> calls them — and letting a call counter throw after 1000
+    invocations:
+  </p>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">test/specs/helpers.config.unit.spec.js</span></div>
+    <pre><code class="language-js">// sketch of the guard used by the regression test
+let calls = 0;
+const trip = () =&gt; {
+  if (++calls &gt; 1000) throw new Error('runaway _fallback loop');
+  return 'b';
+};
+
+// on the old code this fails instead of hanging:
+// expected [Function] to throw error including 'Circular _fallback'
+// but got 'runaway _fallback loop'</code></pre>
+  </div>
+
+  <p>
+    So the buggy path produces a <em>fast failure</em>, and the fixed path produces the rejection
+    the test actually asserts on. The PR reports 302 unit tests, 1976 headless-Chromium tests and
+    the lint/type gates passing, plus a manual check that the literal config from the issue now
+    throws against a built <code>dist</code>. As of this writing the PR is open and unmerged, so
+    treat the guard as proposed, not shipped.
+  </p>
+
+  <h2 id="mitigation">If you ship Chart.js today</h2>
+
+  <p>
+    You cannot fix a dependency from your side, but you can stop untrusted data from reaching the
+    resolver. In order of effort:
+  </p>
+
+  <ol>
+    <li>
+      <strong>Strip the key.</strong> <code>_fallback</code> is internal — a legitimate user config
+      never needs it. Remove it recursively before the config reaches Chart.js, and remove
+      <code>__proto__</code>, <code>prototype</code> and <code>constructor</code> while you are
+      there.
+    </li>
+    <li>
+      <strong>Validate, don't pass through.</strong> Decode imported config into a schema you own
+      (zod, ajv, whatever you already run) with unknown keys rejected. This is the same control
+      that stops mass assignment and prototype pollution, so it is rarely wasted work.
+    </li>
+    <li>
+      <strong>Bound SSR rendering.</strong> Render in a killable child process or thread pool with
+      a hard timeout. A resolver that never returns is indistinguishable from a renderer that never
+      returns, and your process supervision should not care which one it is.
+    </li>
+  </ol>
+
+  <div class="code-block">
+    <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span class="fname">sanitize.js</span></div>
+    <pre><code class="language-js">const UNSAFE = new Set(['_fallback', '__proto__', 'prototype', 'constructor']);
+
+export function sanitizeConfig(value, depth = 0) {
+  if (depth &gt; 32 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((v) =&gt; sanitizeConfig(v, depth + 1));
+
+  const out = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (UNSAFE.has(key)) continue;
+    out[key] = sanitizeConfig(v, depth + 1);
+  }
+  return out;
+}</code></pre>
+  </div>
+
+  <p class="dim">
+    A depth cap is worth keeping independently: it turns any other cyclic structure in imported
+    JSON into a rejection rather than an adventure.
+  </p>
+
+  <h2 id="timeline">Timeline &amp; links</h2>
+
+  <ul>
+    <li><strong>2026-12-10</strong> — issue
+      <a href="https://github.com/chartjs/Chart.js/issues/12635">#12635</a> filed with the repro,
+      measurements from 4.6.2 and master, and the root-cause analysis; labelled
+      <code>type: bug</code>.</li>
+    <li><strong>2026-12-10</strong> — fix proposed as
+      <a href="https://github.com/chartjs/Chart.js/pull/12636">#12636</a> (visited-set guard +
+      regression test); open, unmerged at the time of writing.</li>
+    <li><strong>Status</strong> — no patch release yet. Guard absent from <code>4.6.2</code>.</li>
+  </ul>
+
+  <p>
+    Read the thread for the full evidence trail — measurement table, instrumentation output, and
+    the discussion of throwing versus returning <code>false</code>.
+  </p>
+
+  <div class="note">
+    <span class="label">Takeaway</span>
+    <p>
+      Cycle detection is not a detail of graph code; it belongs to any walk over a structure that
+      came from outside. Two local comparisons against the current and parent key feel like a loop
+      guard, and they are — for chains. They say nothing about rings, and a ring is what an
+      attacker builds when the input is a plain object.
+    </p>
+  </div>
+
+  <div class="post-end">
+    <a href="/">← all writing</a>
+    <a href="https://github.com/chartjs/Chart.js/issues/12635">issue #12635 →</a>
+  </div>
+
+</article>
+</main>
+
+<footer class="site">
+  <div class="inner">
+    <span>© 2026 Nowisar</span>
+    <span class="socials">
+      <a href="https://github.com/Nowisar" rel="me">github</a>
+      <a href="https://medium.com/@nowisar" rel="me">medium</a>
+      <a href="https://x.com/nowisar1878" rel="me">x</a>
+      <a href="https://www.linkedin.com/in/mohamed-nowisar-073964327/" rel="me">linkedin</a>
+    </span>
+    <span>Static site · GitHub Pages · no trackers</span>
+  </div>
+</footer>
+
+<script src="/assets/site.js" defer></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer onload="hljs.highlightAll()"></script>
+</body>
+</html>
