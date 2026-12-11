@@ -5,8 +5,10 @@ Personal write-up site, served by GitHub Pages from the repo root.
 ## Structure
 
 ```
-index.html                     home / post list
+index.html                     home / post list / about teaser
+about.html                     about page (bio, focus areas, recognition)
 posts/<slug>.html              one file per post
+assets/img/portrait.jpg        profile photo (600x750)
 assets/style.css               theme (dark technical)
 assets/site.js                 copy buttons + resolver demo controller
 assets/demo-worker.js          isolated port of Chart.js' addScopes walk
